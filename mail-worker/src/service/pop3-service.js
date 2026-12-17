@@ -3,7 +3,7 @@ import email from '../entity/email';
 import accountService from './account-service';
 import userService from './user-service';
 import BizError from '../error/biz-error';
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { emailConst, isDel } from '../const/entity-const';
 
 function toInt(value, defaultValue = 0) {
@@ -66,15 +66,30 @@ function getDomain(address = '') {
 }
 
 function makeBoundary(prefix, id) {
-	return `----=_CloudMail_${prefix}_${id}_${Math.random().toString(36).slice(2)}`;
+	return `----=_CloudMail_${prefix}_${id}_${crypto.randomUUID()}`;
 }
 
 function normalizeBody(value = '') {
 	return String(value || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n/g, '\r\n');
 }
 
-function estimateSize(row) {
-	return Math.max(512, 900 + String(row.subject || '').length + String(row.text || '').length + String(row.content || '').length);
+// D1 calculates the normalized body size without sending full bodies to the
+// list endpoint. The boundary uses a fixed-length UUID, so the synthetic
+// one-byte body placeholders give the same header/MIME overhead as RETR.
+function normalizedOctets(column) {
+	return `length(CAST(replace(replace(replace(coalesce(${column}, ''), char(13)||char(10), char(10)), char(13), char(10)), char(10), char(13)||char(10)) AS BLOB))`;
+}
+
+function listOctets(row) {
+	const textSize = Number(row.textOctets) || 0;
+	const htmlSize = Number(row.htmlOctets) || 0;
+	const headAndMime = buildRfc822({
+		...row,
+		text: textSize ? 'x' : '',
+		content: htmlSize ? 'x' : ''
+	});
+	return new TextEncoder().encode(headAndMime).length
+		+ Math.max(0, textSize - 1) + Math.max(0, htmlSize - 1);
 }
 
 function buildRfc822(row) {
@@ -161,29 +176,33 @@ const pop3Service = {
 	async list(c, params) {
 		const accountId = toInt(params.accountId);
 		const userId = toInt(params.userId);
-		let limit = toInt(params.limit, 500);
-		if (limit < 1) limit = 1;
-		if (limit > 2000) limit = 2000;
+		const limit = Math.max(1, Math.min(2000, Math.floor(toInt(params.limit, 500))));
+		const before = params.beforeEmailId == null ? null : Number(params.beforeEmailId);
+		if (before !== null && (!Number.isSafeInteger(before) || before < 1)) {
+			throw new BizError('Invalid POP3 list cursor', 400);
+		}
 
 		await assertAccount(c, accountId, userId);
 
-		const rows = await orm(c).select({
-			emailId: email.emailId,
-			subject: email.subject,
-			text: email.text,
-			content: email.content,
-			createTime: email.createTime
-		}).from(email).where(and(
-			eq(email.accountId, accountId),
-			eq(email.userId, userId),
-			eq(email.type, emailConst.type.RECEIVE),
-			eq(email.isDel, isDel.NORMAL)
-		)).orderBy(asc(email.emailId)).limit(limit).all();
-
-		return rows.map(row => ({
+		// Keyset paging, newest IDs first. Pages are returned in ascending
+		// order to retain the original response shape and UIDL format.
+		const query = `SELECT email_id AS emailId, send_email AS sendEmail,
+			name, subject, recipient, cc, to_email AS toEmail, to_name AS toName,
+			in_reply_to AS inReplyTo, relation, message_id AS messageId,
+			create_time AS createTime,
+			${normalizedOctets('text')} AS textOctets,
+			${normalizedOctets('content')} AS htmlOctets
+			FROM email WHERE account_id = ? AND user_id = ? AND type = ? AND is_del = ?
+			${before === null ? '' : 'AND email_id < ?'}
+			ORDER BY email_id DESC LIMIT ?`;
+		const args = [accountId, userId, emailConst.type.RECEIVE, isDel.NORMAL];
+		if (before !== null) args.push(before);
+		args.push(limit);
+		const { results: rows } = await c.env.db.prepare(query).bind(...args).all();
+		return rows.reverse().map(row => ({
 			emailId: row.emailId,
 			uid: `cloudmail-${row.emailId}`,
-			octets: estimateSize(row),
+			octets: listOctets(row),
 			createTime: row.createTime || null
 		}));
 	},
@@ -218,18 +237,27 @@ const pop3Service = {
 	async delete(c, params) {
 		const accountId = toInt(params.accountId);
 		const userId = toInt(params.userId);
-		const ids = Array.isArray(params.emailIds) ? params.emailIds.map(item => toInt(item)).filter(Boolean) : [];
+		const ids = Array.isArray(params.emailIds)
+			? [...new Set(params.emailIds.map(Number).filter(id => Number.isSafeInteger(id) && id > 0))]
+			: [];
 		await assertAccount(c, accountId, userId);
-		if (ids.length === 0) return { deleted: 0 };
+		if (!ids.length) return { deleted: 0 };
+		if (ids.length > 10000) throw new BizError('Too many POP3 delete IDs', 400);
 
-		await orm(c).update(email).set({ isDel: isDel.DELETE }).where(and(
-			eq(email.accountId, accountId),
-			eq(email.userId, userId),
-			inArray(email.emailId, ids)
-		)).run();
-
-		return { deleted: ids.length };
+		// The D1 bind limit applies to each statement. Keep the update
+		// atomic, including for QUIT with many marked messages.
+		const statements = [];
+		for (let i = 0; i < ids.length; i += 90) {
+			const part = ids.slice(i, i + 90);
+			statements.push(c.env.db.prepare(
+				`UPDATE email SET is_del = ? WHERE account_id = ? AND user_id = ?
+				AND type = ? AND is_del = ? AND email_id IN (${part.map(() => '?').join(',')})`
+			).bind(isDel.DELETE, accountId, userId, emailConst.type.RECEIVE, isDel.NORMAL, ...part));
+		}
+		const results = await c.env.db.batch(statements);
+		return { deleted: results.reduce((sum, r) => sum + (r.meta?.changes || 0), 0) };
 	}
+
 };
 
 export default pop3Service;
